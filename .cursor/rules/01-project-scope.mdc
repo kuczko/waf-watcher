@@ -1,0 +1,16 @@
+---
+description: Project scope and generic implementation constraints
+alwaysApply: true
+---
+
+# Project Scope
+
+- Treat this repository as a WAF false-positive watcher service.
+- Prioritize correctness, observability, and OpenAI cost reduction.
+- Keep behavior generic and publishable by default.
+
+# Hard Constraints
+
+- Do not hardcode customer-specific URI paths, rule IDs, hostnames, or account-specific values.
+- Use environment-driven configuration for tenant-specific behavior.
+- Keep code and docs aligned when behavior/config changes.

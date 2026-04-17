@@ -1,0 +1,15 @@
+---
+description: Testing and quality expectations for logic changes
+alwaysApply: true
+---
+
+# Code Quality And Tests
+
+- When changing parser, pattern, cache, or alert behavior, add or update tests in `tests/`.
+- Keep logic readable and predictable; prefer small focused functions.
+- Avoid silent behavior changes without explicit reason.
+
+# Validation
+
+- Run `pytest` before finalizing.
+- If tests cannot run, state why and provide exact next-step verification commands.

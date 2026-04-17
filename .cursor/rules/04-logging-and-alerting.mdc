@@ -1,0 +1,18 @@
+---
+description: Logging and alerting behavior consistency
+alwaysApply: true
+---
+
+# Logging And Alerting Standards
+
+- Keep key operational decisions visible at `INFO`:
+  - OpenAI decision
+  - Decision cache hit
+  - Pattern cache hit
+  - 60-second metrics summary
+- Keep false-positive fallback alerts available when Slack is not configured.
+- Do not remove useful context from alerts (`uri`, effective rule, CloudWatch link).
+
+# Reliability
+
+- Prefer resilient behavior over hard failures for optional integrations (for example Slack).

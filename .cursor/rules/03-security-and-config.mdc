@@ -1,0 +1,16 @@
+---
+description: Security, secrets, and configuration hygiene
+alwaysApply: true
+---
+
+# Security And Config Hygiene
+
+- Never commit secrets, tokens, credentials, webhook URLs, or private account data.
+- Keep `.env` out of version control; only document placeholders in `.env.example`.
+- Ensure new operational toggles are configurable via env variables.
+
+# Documentation Rule
+
+- Every new env variable must be added to:
+  - `.env.example`
+  - `README.md` configuration section

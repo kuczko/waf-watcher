@@ -1,0 +1,5 @@
+boto3
+openai
+python-dotenv
+requests
+pytest
