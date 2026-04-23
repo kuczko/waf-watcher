@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import hashlib
 import json
 import logging
@@ -133,10 +134,13 @@ class CacheDB:
                 reason TEXT NOT NULL,
                 conditions_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                ignored INTEGER NOT NULL DEFAULT 0,
                 hit_count INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        if not self._column_exists("pattern_rules", "ignored"):
+            self.conn.execute("ALTER TABLE pattern_rules ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
         self.conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_pattern_classification
@@ -144,6 +148,13 @@ class CacheDB:
             """
         )
         self.conn.commit()
+
+    def _column_exists(self, table_name: str, column_name: str) -> bool:
+        rows = self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        for row in rows:
+            if row["name"] == column_name:
+                return True
+        return False
 
     def get_decision_for_event_hash(self, event_hash: str) -> Optional[sqlite3.Row]:
         cur = self.conn.execute(
@@ -204,8 +215,8 @@ class CacheDB:
 
         cur = self.conn.execute(
             """
-            INSERT INTO pattern_rules(classification, reason, conditions_json, created_at, hit_count)
-            VALUES (?, ?, ?, ?, 0)
+            INSERT INTO pattern_rules(classification, reason, conditions_json, created_at, ignored, hit_count)
+            VALUES (?, ?, ?, ?, 0, 0)
             """,
             (
                 classification,
@@ -217,12 +228,35 @@ class CacheDB:
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def list_patterns(self, classification: str) -> List[sqlite3.Row]:
+    def list_patterns(self, classification: str, include_ignored: bool = False) -> List[sqlite3.Row]:
+        query = "SELECT * FROM pattern_rules WHERE classification = ?"
+        params: Tuple[Any, ...] = (classification,)
+        if not include_ignored:
+            query += " AND ignored = 0"
+        query += " ORDER BY id ASC"
+        cur = self.conn.execute(query, params)
+        return cur.fetchall()
+
+    def list_ignored_patterns(self) -> List[sqlite3.Row]:
         cur = self.conn.execute(
-            "SELECT * FROM pattern_rules WHERE classification = ? ORDER BY id ASC",
-            (classification,),
+            "SELECT * FROM pattern_rules WHERE ignored = 1 ORDER BY id ASC"
         )
         return cur.fetchall()
+
+    def set_pattern_ignored(self, pattern_id: int, ignored: bool) -> bool:
+        cur = self.conn.execute(
+            "UPDATE pattern_rules SET ignored = ? WHERE id = ?",
+            (1 if ignored else 0, pattern_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_pattern(self, pattern_id: int) -> Optional[sqlite3.Row]:
+        cur = self.conn.execute(
+            "SELECT * FROM pattern_rules WHERE id = ?",
+            (pattern_id,),
+        )
+        return cur.fetchone()
 
     def increment_pattern_hit(self, pattern_id: int) -> None:
         self.conn.execute(
@@ -770,8 +804,7 @@ def parse_waf_event(message: str, mode: str) -> Optional[Dict[str, Any]]:
     return event
 
 
-def main() -> None:
-    load_dotenv()
+def run_watcher() -> None:
     cfg = Config.from_env()
     logger.setLevel(getattr(logging, cfg.log_level, logging.INFO))
 
@@ -790,6 +823,7 @@ def main() -> None:
         "openai_calls": 0,
         "decision_cache_hits": 0,
         "pattern_cache_hits": 0,
+        "ignored_pattern_hits": 0,
         "alerts_sent": 0,
         "false_positive": 0,
         "true_positive": 0,
@@ -817,11 +851,12 @@ def main() -> None:
             if now - metrics_window_start >= 60:
                 logger.info(
                     "Metrics 60s: processed=%s openai_calls=%s decision_cache_hits=%s "
-                    "pattern_cache_hits=%s false_positive=%s true_positive=%s alerts_sent=%s",
+                    "pattern_cache_hits=%s ignored_pattern_hits=%s false_positive=%s true_positive=%s alerts_sent=%s",
                     metrics["processed"],
                     metrics["openai_calls"],
                     metrics["decision_cache_hits"],
                     metrics["pattern_cache_hits"],
+                    metrics["ignored_pattern_hits"],
                     metrics["false_positive"],
                     metrics["true_positive"],
                     metrics["alerts_sent"],
@@ -900,6 +935,35 @@ def main() -> None:
                         metrics["true_positive"] += 1
                     continue
                 logger.debug("Decision cache miss hash=%s", ev_hash[:12])
+
+                ignored_pattern_hit = False
+                for pattern in db.list_ignored_patterns():
+                    conditions = json.loads(pattern["conditions_json"])
+                    if PatternEngine.match_conditions(features, conditions):
+                        ignored_pattern_hit = True
+                        metrics["ignored_pattern_hits"] += 1
+                        db.increment_pattern_hit(int(pattern["id"]))
+                        rule = display_rule(features)
+                        logger.info(
+                            "Ignored pattern hit hash=%s pattern_id=%s uri=%s rule=%s",
+                            ev_hash[:12],
+                            int(pattern["id"]),
+                            uri,
+                            rule,
+                        )
+                        db.save_decision(
+                            event_hash=ev_hash,
+                            classification="ignored",
+                            confidence=1.0,
+                            reason=f"Ignored pattern #{int(pattern['id'])}",
+                            source="ignore-pattern-cache",
+                            matched_rule_id=int(pattern["id"]),
+                            raw_event_json=raw_message,
+                            ai_response_json=None,
+                        )
+                        break
+                if ignored_pattern_hit:
+                    continue
 
                 matched_pattern_id = None
                 matched_pattern_reason = None
@@ -1092,6 +1156,155 @@ def main() -> None:
         except Exception as exc:
             logger.exception("Unexpected loop error: %s", exc)
             time.sleep(cfg.poll_interval_seconds)
+
+
+def run_pattern_cli(args: argparse.Namespace) -> int:
+    db_path = os.getenv("SQLITE_PATH", "./waf_fp_cache.db")
+    db = CacheDB(db_path)
+
+    if args.patterns_command == "list":
+        rows: List[sqlite3.Row]
+        if args.classification == "all":
+            rows = db.conn.execute("SELECT * FROM pattern_rules ORDER BY id ASC").fetchall()
+        elif args.classification == "ignored":
+            rows = db.list_ignored_patterns()
+        else:
+            rows = db.list_patterns(args.classification, include_ignored=True)
+        for row in rows:
+            print(
+                json.dumps(
+                    {
+                        "id": int(row["id"]),
+                        "classification": row["classification"],
+                        "ignored": bool(row["ignored"]),
+                        "hit_count": int(row["hit_count"]),
+                        "reason": row["reason"],
+                        "conditions": json.loads(row["conditions_json"]),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        return 0
+
+    if args.patterns_command == "list-ignored":
+        rows = db.list_ignored_patterns()
+        for row in rows:
+            print(
+                json.dumps(
+                    {
+                        "id": int(row["id"]),
+                        "classification": row["classification"],
+                        "ignored": bool(row["ignored"]),
+                        "hit_count": int(row["hit_count"]),
+                        "reason": row["reason"],
+                        "conditions": json.loads(row["conditions_json"]),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        return 0
+
+    if args.patterns_command == "list-active":
+        rows = db.conn.execute(
+            "SELECT * FROM pattern_rules WHERE ignored = 0 ORDER BY id ASC"
+        ).fetchall()
+        for row in rows:
+            print(
+                json.dumps(
+                    {
+                        "id": int(row["id"]),
+                        "classification": row["classification"],
+                        "ignored": bool(row["ignored"]),
+                        "hit_count": int(row["hit_count"]),
+                        "reason": row["reason"],
+                        "conditions": json.loads(row["conditions_json"]),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        return 0
+
+    if args.patterns_command == "ignore":
+        ok = db.set_pattern_ignored(args.id, True)
+        if not ok:
+            print(f"Pattern id={args.id} not found")
+            return 1
+        print(f"Pattern id={args.id} marked as ignored")
+        return 0
+
+    if args.patterns_command == "show":
+        row = db.get_pattern(args.id)
+        if row is None:
+            print(f"Pattern id={args.id} not found")
+            return 1
+        print(
+            json.dumps(
+                {
+                    "id": int(row["id"]),
+                    "classification": row["classification"],
+                    "ignored": bool(row["ignored"]),
+                    "hit_count": int(row["hit_count"]),
+                    "reason": row["reason"],
+                    "conditions": json.loads(row["conditions_json"]),
+                },
+                ensure_ascii=True,
+            )
+        )
+        return 0
+
+    if args.patterns_command == "unignore":
+        ok = db.set_pattern_ignored(args.id, False)
+        if not ok:
+            print(f"Pattern id={args.id} not found")
+            return 1
+        print(f"Pattern id={args.id} removed from ignored state")
+        return 0
+
+    return 1
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="WAF false-positive watcher and pattern CLI")
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("run", help="Run watcher loop (default)")
+
+    patterns = subparsers.add_parser("patterns", help="Manage cached patterns")
+    pattern_sub = patterns.add_subparsers(dest="patterns_command", required=True)
+
+    list_cmd = pattern_sub.add_parser("list", help="List patterns")
+    list_cmd.add_argument(
+        "--classification",
+        choices=["all", "false_positive", "true_positive", "ignored"],
+        default="all",
+        help="Filter pattern list by classification",
+    )
+
+    pattern_sub.add_parser("list-ignored", help="List only ignored patterns")
+    pattern_sub.add_parser("list-active", help="List only active (non-ignored) patterns")
+
+    ignore_cmd = pattern_sub.add_parser("ignore", help="Mark pattern as ignored")
+    ignore_cmd.add_argument("--id", type=int, required=True, help="Pattern ID")
+
+    show_cmd = pattern_sub.add_parser("show", help="Show one pattern by ID")
+    show_cmd.add_argument("--id", type=int, required=True, help="Pattern ID")
+
+    unignore_cmd = pattern_sub.add_parser("unignore", help="Remove ignored mark from pattern")
+    unignore_cmd.add_argument("--id", type=int, required=True, help="Pattern ID")
+    return parser
+
+
+def main() -> None:
+    load_dotenv()
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    if args.command in (None, "run"):
+        run_watcher()
+        return
+
+    if args.command == "patterns":
+        raise SystemExit(run_pattern_cli(args))
 
 
 if __name__ == "__main__":

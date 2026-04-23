@@ -44,6 +44,38 @@ Fill in `.env`:
 python waf_false_positive_watcher.py
 ```
 
+## Pattern Ignorelist (CLI)
+
+You can mark cached patterns as ignored so matching events trigger no action:
+- no OpenAI call
+- no Slack/log false-positive alert
+- decision stored as `ignored`
+
+Examples:
+
+```bash
+# List all cached patterns
+python waf_false_positive_watcher.py patterns list
+
+# List only ignored patterns
+python waf_false_positive_watcher.py patterns list --classification ignored
+
+# List only ignored patterns (shortcut)
+python waf_false_positive_watcher.py patterns list-ignored
+
+# List only active (non-ignored) patterns
+python waf_false_positive_watcher.py patterns list-active
+
+# Mark a pattern as ignored
+python waf_false_positive_watcher.py patterns ignore --id 12
+
+# Show one pattern details
+python waf_false_positive_watcher.py patterns show --id 12
+
+# Remove ignored flag
+python waf_false_positive_watcher.py patterns unignore --id 12
+```
+
 ## Cache behavior
 
 There are two cache levels:
